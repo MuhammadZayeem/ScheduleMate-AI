@@ -1,208 +1,59 @@
-import pandas as pd
+import argparse
+from io import BytesIO
+from pathlib import Path
+
 import joblib
-
-from sklearn.model_selection import train_test_split
-
+import pandas as pd
 from sklearn.compose import ColumnTransformer
-
-from sklearn.preprocessing import (
-    OneHotEncoder,
-    StandardScaler,
-    LabelEncoder
-)
-
+from sklearn.metrics import classification_report, confusion_matrix
+from sklearn.model_selection import StratifiedKFold, cross_val_predict
 from sklearn.pipeline import Pipeline
-
+from sklearn.preprocessing import LabelEncoder, OneHotEncoder, StandardScaler
 from sklearn.tree import DecisionTreeClassifier
 
-from sklearn.metrics import (
-    accuracy_score,
-    classification_report,
-    confusion_matrix
-)
+from ml_model import FEATURES, MODEL_PATH
 
 
-# ==========================================
-# STEP 1: LOAD CLEANED DATASET
-# ==========================================
+def train(data_path, model_path, evaluate_only=False):
+    frame = pd.read_csv(data_path)
+    frame = frame[[*FEATURES, "priority"]].drop_duplicates()
+    features = frame[list(FEATURES)]
+    labels = LabelEncoder()
+    target = labels.fit_transform(frame["priority"])
+    folds = min(5, frame["priority"].value_counts().min())
+    if len(labels.classes_) < 2 or folds < 2:
+        raise ValueError("Evaluation requires at least two classes with two examples per class.")
 
-df = pd.read_csv("cleaned_data.csv")
-
-print("DATASET LOADED SUCCESSFULLY")
-
-print(df.head())
-
-
-# ==========================================
-# STEP 2: SEPARATE FEATURES AND TARGET
-# ==========================================
-
-X = df[["days_left", "duration", "category"]]
-
-y = df["priority"]
-
-
-print("\nINPUT FEATURES:")
-print(X.head())
-
-print("\nTARGET VARIABLE:")
-print(y.head())
-
-
-# ==========================================
-# STEP 3: ENCODE TARGET LABELS
-# ==========================================
-
-label_encoder = LabelEncoder()
-
-y = label_encoder.fit_transform(y)
-
-print("\nENCODED PRIORITY LABELS:")
-print(y)
-
-
-# ==========================================
-# STEP 4: SPLIT DATASET
-# ==========================================
-
-X_train, X_test, y_train, y_test = train_test_split(
-
-    X,
-    y,
-
-    test_size=0.25,
-
-    random_state=42,
-
-    stratify=y
-
-)
-
-print("\nTRAINING DATA:", len(X_train))
-
-print("TESTING DATA:", len(X_test))
-
-
-# ==========================================
-# STEP 5: PREPROCESSING
-# ==========================================
-
-preprocessor = ColumnTransformer(
-
-    transformers=[
-
-        (
-            "numeric",
-            StandardScaler(),
-            ["days_left", "duration"]
-        ),
-
-        (
-            "categorical",
-            OneHotEncoder(handle_unknown="ignore"),
-            ["category"]
-        )
-
-    ]
-
-)
-
-
-# ==========================================
-# STEP 6: CREATE CLASSIFICATION MODEL
-# ==========================================
-
-model = Pipeline([
-
-    ("preprocessing", preprocessor),
-
-    (
-        "classifier",
-        DecisionTreeClassifier(
-            max_depth=3,
-            random_state=42
-        )
+    pipeline = Pipeline([
+        ("preprocessing", ColumnTransformer([
+            ("numeric", StandardScaler(), ["days_left", "duration"]),
+            ("categorical", OneHotEncoder(handle_unknown="ignore"), ["category"]),
+        ])),
+        ("classifier", DecisionTreeClassifier(max_depth=3, random_state=42)),
+    ])
+    predictions = cross_val_predict(
+        pipeline, features, target,
+        cv=StratifiedKFold(n_splits=folds, shuffle=True, random_state=42),
     )
+    print(f"{len(frame)} distinct labeled examples | {folds}-fold stratified cross-validation")
+    print("Label counts:", frame["priority"].value_counts().to_dict())
+    print(classification_report(target, predictions, target_names=labels.classes_, zero_division=0))
+    print(f"Confusion matrix (labels: {', '.join(labels.classes_)}):")
+    print(confusion_matrix(target, predictions))
+    print("These results describe this small dataset. Accuracy on new student tasks is unknown.")
 
-])
-
-
-# ==========================================
-# STEP 7: TRAIN MODEL
-# ==========================================
-
-model.fit(X_train, y_train)
-
-print("\nMODEL TRAINING COMPLETED!")
-
-
-# ==========================================
-# STEP 8: MAKE PREDICTIONS
-# ==========================================
-
-predictions = model.predict(X_test)
+    if not evaluate_only:
+        pipeline.fit(features, target)
+        bundle = BytesIO()
+        joblib.dump({"model": pipeline, "label_encoder": labels}, bundle)
+        model_path.write_bytes(bundle.getvalue())
+        print(f"Saved trained model to {model_path}")
 
 
-# ==========================================
-# STEP 9: MODEL EVALUATION
-# ==========================================
-
-accuracy = accuracy_score(
-    y_test,
-    predictions
-)
-
-print("\nMODEL ACCURACY:")
-
-print(accuracy * 100, "%")
-
-
-print("\nCLASSIFICATION REPORT:")
-
-print(
-
-    classification_report(
-
-        y_test,
-
-        predictions,
-
-        labels=[0, 1, 2],
-
-        target_names=label_encoder.classes_,
-
-        zero_division=0
-
-    )
-
-)
-
-
-print("\nCONFUSION MATRIX:")
-
-print(
-
-    confusion_matrix(
-        y_test,
-        predictions
-    )
-
-)
-
-
-# ==========================================
-# STEP 10: SAVE TRAINED MODEL
-# ==========================================
-
-joblib.dump(
-
-    {
-        "model": model,
-        "label_encoder": label_encoder
-    },
-
-    "priority_model.pkl"
-
-)
-
-print("\nTRAINED MODEL SAVED SUCCESSFULLY!")
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Evaluate and train ScheduleMate priority prediction.")
+    parser.add_argument("--data", type=Path, default=Path(__file__).with_name("cleaned_data.csv"))
+    parser.add_argument("--output", type=Path, default=MODEL_PATH)
+    parser.add_argument("--evaluate-only", action="store_true")
+    args = parser.parse_args()
+    train(args.data, args.output, args.evaluate_only)

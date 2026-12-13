@@ -1,407 +1,198 @@
-from datetime import datetime, date, time, timedelta
+from collections import defaultdict, deque
+from datetime import datetime, time, timedelta
 
-# ==========================================
-# PRIORITY ORDER
-# ==========================================
-
-PRIORITY_ORDER = {
-    "High": 1,
-    "Medium": 2,
-    "Low": 3
-}
+from database import Task, UnavailablePeriod
 
 
-# ==========================================
-# ROUND TIME TO NEXT HALF HOUR
-# ==========================================
-
-def round_to_next_half_hour(current_time):
-
-    current_time = current_time.replace(
-        second=0,
-        microsecond=0
-    )
-
-    if current_time.minute < 30:
-        return current_time.replace(minute=30)
-
-    return current_time.replace(minute=0) + timedelta(hours=1)
+PRIORITY_ORDER = {"High": 1, "Medium": 2, "Low": 3}
+PLAN_DAYS = 7
 
 
-# ==========================================
-# GENERATE AUTOMATIC SCHEDULE
-# ==========================================
+def round_to_next_half_hour(moment):
+    boundary = moment.replace(minute=(moment.minute // 30) * 30, second=0, microsecond=0)
+    return boundary if moment == boundary else boundary + timedelta(minutes=30)
 
-def generate_schedule(
-    tasks,
-    daily_start=time(16, 0),
-    daily_end=time(21, 0),
-    days=7,
-    unavailable_times=None
-):
 
-    today = date.today()
+def _minutes(start, end):
+    return int((end - start).total_seconds() // 60)
 
-    current_time = round_to_next_half_hour(datetime.now())
 
-    if unavailable_times is None:
-        unavailable_times = []
+def available_intervals(daily_start, daily_end, unavailable_times=(), *, now=None, days=PLAN_DAYS):
+    """Return free intervals for each date, including dates with zero capacity."""
+    if daily_start >= daily_end:
+        raise ValueError("Choose an end time later than the start time.")
+    if days < 1:
+        raise ValueError("The planning window must include at least one day.")
 
-    pending_tasks = [
-        task for task in tasks
-        if task[5] in ("Pending", "Missed")
-    ]
+    now = now or datetime.now()
+    today = now.date()
+    blocks = defaultdict(list)
+    for row in unavailable_times:
+        period = UnavailablePeriod(*row)
+        blocks[period.date].append((time.fromisoformat(period.start), time.fromisoformat(period.end)))
 
-    pending_tasks.sort(
-        key=lambda task: (
-            task[2],
-            PRIORITY_ORDER.get(task[4], 3)
-        )
-    )
+    availability = {}
+    for offset in range(days):
+        day = today + timedelta(days=offset)
+        cursor = datetime.combine(day, daily_start)
+        end = datetime.combine(day, daily_end)
+        if offset == 0:
+            cursor = max(cursor, round_to_next_half_hour(now))
 
-    schedule = []
-    unscheduled = []
+        free = availability[day.isoformat()] = []
+        for block_start, block_end in sorted(blocks[day.isoformat()]):
+            start = datetime.combine(day, block_start)
+            stop = datetime.combine(day, block_end)
+            if stop <= cursor or stop <= start:
+                continue
+            if start >= end:
+                break
+            if cursor < start:
+                free.append((cursor, start))
+            cursor = max(cursor, stop)
+        if cursor < end:
+            free.append((cursor, end))
 
-    daily_cursor = {}
+    return availability
 
-    for task in pending_tasks:
 
-        task_id = task[0]
-        name = task[1]
-        deadline = date.fromisoformat(task[2])
-        duration = float(task[3])
-        priority = task[4]
-        status = task[5]
+def _open_tasks(tasks):
+    return [Task(*task) for task in tasks if task[5] in ("Pending", "Missed")]
 
-        if status == "Missed":
 
-            deadline = max(
-                deadline,
-                today + timedelta(days=days - 1)
-            )
+def _sort_key(task, today):
+    recovery = task.status == "Missed" or task.deadline < today
+    return recovery, task.deadline, PRIORITY_ORDER.get(task.priority, 3), task.id
 
-        remaining_minutes = round(duration * 60)
 
-        if deadline < today:
+def generate_schedule(tasks, daily_start=time(16), daily_end=time(21),
+                      days=PLAN_DAYS, unavailable_times=None, *, now=None):
+    now = now or datetime.now()
+    today = now.date().isoformat()
+    free_by_day = {
+        day: deque(intervals)
+        for day, intervals in available_intervals(
+            daily_start, daily_end, unavailable_times or (), now=now, days=days
+        ).items()
+    }
+    horizon_end = next(reversed(free_by_day))
+    schedule, unscheduled = [], []
 
-            unscheduled.append({
-                "task": name,
-                "reason": "Deadline has already passed"
-            })
+    for task in sorted(_open_tasks(tasks), key=lambda task: _sort_key(task, today)):
+        recovery = task.status == "Missed" or task.deadline < today
+        last_day = horizon_end if recovery else min(task.deadline, horizon_end)
+        remaining = round(task.duration * 60)
+        required = remaining
 
-            continue
-
-        current_day = today
-
-        while (
-            remaining_minutes > 0
-            and current_day <= deadline
-            and current_day < today + timedelta(days=days)
-        ):
-
-            day_start = datetime.combine(
-                current_day,
-                daily_start
-            )
-
-            day_end = datetime.combine(
-                current_day,
-                daily_end
-            )
-
-            if current_day == today:
-
-                day_start = max(
-                    day_start,
-                    current_time
-                )
-
-            cursor = daily_cursor.get(
-                current_day,
-                day_start
-            )
-
-            blocked_periods = []
-
-            for period in unavailable_times:
-
-                if period[2] == current_day.isoformat():
-
-                    blocked_start = datetime.combine(
-                        current_day,
-                        datetime.strptime(
-                            period[3], "%H:%M"
-                        ).time()
-                    )
-
-                    blocked_end = datetime.combine(
-                        current_day,
-                        datetime.strptime(
-                            period[4], "%H:%M"
-                        ).time()
-                    )
-
-                    blocked_periods.append(
-                        (blocked_start, blocked_end)
-                    )
-
-            blocked_periods.sort()
-
-            while remaining_minutes > 0 and cursor < day_end:
-
-                # Skip unavailable periods
-                blocking_period = next(
-                    (
-                        period for period in blocked_periods
-                        if period[0] <= cursor < period[1]
-                    ),
-                    None
-                )
-
-                if blocking_period:
-
-                    cursor = blocking_period[1]
+        for day, free in free_by_day.items():
+            if day > last_day or remaining <= 0:
+                break
+            while free and remaining > 0:
+                start, end = free.popleft()
+                allocated = min(remaining, _minutes(start, end))
+                if allocated <= 0:
                     continue
-
-                # Find next unavailable period
-                next_block = next(
-                    (
-                        period for period in blocked_periods
-                        if period[0] > cursor
-                    ),
-                    None
-                )
-
-                available_until = day_end
-
-                if next_block:
-
-                    available_until = min(
-                        available_until,
-                        next_block[0]
-                    )
-
-                available_minutes = int(
-                    (available_until - cursor).total_seconds() / 60
-                )
-
-                if available_minutes <= 0:
-                    break
-
-                allocated_minutes = min(
-                    remaining_minutes,
-                    available_minutes
-                )
-
-                end_time = cursor + timedelta(
-                    minutes=allocated_minutes
-                )
-
+                finish = start + timedelta(minutes=allocated)
                 schedule.append({
-
-                    "Task ID": task_id,
-                    "Task": name,
-
-                    "Date": current_day.strftime("%Y-%m-%d"),
-
-                    "Start": cursor.strftime("%I:%M %p"),
-
-                    "End": end_time.strftime("%I:%M %p"),
-
-                    "Duration": allocated_minutes / 60,
-
-                    "Priority": priority
-
+                    "Task ID": task.id, "Task": task.name, "Date": day,
+                    "Start": start.strftime("%H:%M"), "End": finish.strftime("%H:%M"),
+                    "Duration": allocated / 60, "Priority": task.priority,
                 })
+                remaining -= allocated
+                if finish < end:
+                    free.appendleft((finish, end))
 
-                cursor = end_time
-
-                remaining_minutes -= allocated_minutes
-
-            daily_cursor[current_day] = cursor
-
-            current_day += timedelta(days=1)
-
-        if remaining_minutes > 0:
-
+        if remaining > 0:
+            boundary = f"by its {task.deadline} deadline" if not recovery and task.deadline <= horizon_end else "within this planning window"
+            reason = f"{remaining} of {required} minutes still need time {boundary}."
             unscheduled.append({
-
-                "task": name,
-
-                "reason": (
-                    f"Not enough available time before {deadline}"
-                )
-
+                "task_id": task.id, "task": task.name, "priority": task.priority,
+                "deadline": task.deadline, "remaining_minutes": remaining, "reason": reason,
             })
 
+    schedule.sort(key=lambda slot: (slot["Date"], slot["Start"]))
     return schedule, unscheduled
 
 
-# ==========================================
-# GENERATE SCHEDULING EXPLANATIONS
-# ==========================================
-
 def generate_explanations(tasks, schedule, unscheduled):
+    slots_by_task = defaultdict(list)
+    for slot in schedule:
+        slots_by_task[slot["Task ID"]].append(slot)
 
     explanations = []
-
-    # Explain scheduled tasks
-    for task in tasks:
-
-        task_id = task[0]
-        name = task[1]
-        deadline = task[2]
-        priority = task[4]
-        status = task[5]
-
-        task_slots = [
-            slot for slot in schedule
-            if slot["Task ID"] == task_id
-        ]
-
-        if task_slots:
-
-            if status == "Missed":
-
-                reason = (
-                    f"{name} was previously missed, "
-                    "so it was included in the new schedule."
-                )
-
-            else:
-
-                reason = (
-                    f"{name} was scheduled because it has a "
-                    f"{priority} priority and a deadline of {deadline}."
-                )
-
-            for slot in task_slots:
-
-                reason += (
-                    f" Scheduled on {slot['Date']} "
-                    f"from {slot['Start']} to {slot['End']}."
-                )
-
-            explanations.append(reason)
-
-    # Explain unscheduled tasks
-    for item in unscheduled:
-
-        explanations.append(
-            f"{item['task']} could not be scheduled: "
-            f"{item['reason']}."
-        )
-
+    for task in _open_tasks(tasks):
+        slots = slots_by_task[task.id]
+        if not slots:
+            continue
+        first = slots[0]
+        if task.status == "Missed" or task.deadline < first["Date"]:
+            decision = f"used recovery time after current assignments were placed. Its original deadline was {task.deadline}."
+        else:
+            decision = f"was placed by its {task.deadline} deadline. Its {task.priority.lower()} priority breaks ties between tasks with the same deadline."
+        sessions = ", ".join(f"{slot['Date']} at {slot['Start']}–{slot['End']}" for slot in slots)
+        explanations.append(f"{task.name} {decision} Sessions: {sessions}.")
+    explanations.extend(f"{item['task']} has unfinished work. {item['reason']}" for item in unscheduled)
     return explanations
-def generate_task_advice(tasks):
 
-    from datetime import date
 
-    advice = []
-
-    # Get today's date
-    today = date.today()
-
-    # Select only pending and missed tasks
-    pending_tasks = [
-        task for task in tasks
-        if task[5] in ("Pending", "Missed")
-    ]
-
-    # Check if there are any pending tasks
-    if not pending_tasks:
-        return ["Great! You have no pending tasks."]
-
-    # Sort tasks by deadline and priority
-    pending_tasks.sort(
-        key=lambda task: (
-            task[2],
-            PRIORITY_ORDER.get(task[4], 3)
-        )
-    )
-
-    # Analyze each task
-    for task in pending_tasks:
-
-        name = task[1]
-        deadline = date.fromisoformat(task[2])
-        priority = task[4]
-        status = task[5]
-
-        days_left = (deadline - today).days
-
-        if status == "Missed" or days_left < 0:
-
-            advice.append(
-                f"'{name}' has been missed. "
-                "You should reschedule it."
-            )
-
-        elif days_left == 0:
-
-            advice.append(
-                f"'{name}' is due today. "
-                "Complete it as soon as possible."
-            )
-
-        elif days_left == 1:
-
-            advice.append(
-                f"'{name}' is due tomorrow. "
-                "Give it high attention."
-            )
-
-        elif days_left <= 3:
-
-            advice.append(
-                f"'{name}' is due in {days_left} days. "
-                "Start working on it soon."
-            )
-
-        elif priority == "High":
-
-            advice.append(
-                f"'{name}' has high priority. "
-                "Try to complete it early."
-            )
-
-    # Recommend the first task in the sorted list
-    first_task = pending_tasks[0]
-
-    advice.insert(
-        0,
-        f"Recommended next task: {first_task[1]}"
-    )
-
-    return advice
-def analyze_workload(tasks, daily_start=time(16, 0), daily_end=time(21, 0), days=7):
-
-    pending_tasks = [
-        task for task in tasks
-        if task[5] in ("Pending", "Missed")
-    ]
-
-    total_tasks = len(pending_tasks)
-
-    total_hours = sum(
-        task[3] for task in pending_tasks
-    )
-
-    daily_available_hours = (
-        datetime.combine(date.today(), daily_end)
-        - datetime.combine(date.today(), daily_start)
-    ).total_seconds() / 3600
-
-    available_hours = daily_available_hours * days
-
-    if total_hours > available_hours:
-        workload_status = "Overloaded"
-    else:
-        workload_status = "Manageable"
-
+def analyze_workload(tasks, daily_start=time(16), daily_end=time(21), days=PLAN_DAYS,
+                     unavailable_times=None, *, now=None):
+    now = now or datetime.now()
+    today = now.date().isoformat()
+    open_tasks = _open_tasks(tasks)
+    by_day = available_intervals(daily_start, daily_end, unavailable_times or (), now=now, days=days)
+    due = defaultdict(int)
+    for task in open_tasks:
+        if task.status == "Pending" and task.deadline in by_day:
+            due[task.deadline] += round(task.duration * 60)
+    cumulative_free = cumulative_due = 0
+    first_tight_deadline = None
+    daily = {}
+    for day, intervals in by_day.items():
+        minutes = sum(_minutes(start, end) for start, end in intervals)
+        daily[day] = {"available_hours": round(minutes / 60, 2), "due_hours": round(due[day] / 60, 2)}
+        cumulative_free += minutes
+        cumulative_due += due[day]
+        if due[day] and cumulative_due > cumulative_free and first_tight_deadline is None:
+            first_tight_deadline = day
+    total_minutes = sum(round(task.duration * 60) for task in open_tasks)
     return {
-        "total_tasks": total_tasks,
-        "total_hours": total_hours,
-        "available_hours": available_hours,
-        "workload_status": workload_status
+        "total_tasks": len(open_tasks),
+        "total_hours": round(total_minutes / 60, 2),
+        "available_hours": round(cumulative_free / 60, 2),
+        "workload_status": "Overloaded" if total_minutes > cumulative_free or first_tight_deadline else "Manageable",
+        "capacity_gap_hours": round(max(0, total_minutes - cumulative_free) / 60, 2),
+        "first_tight_deadline": first_tight_deadline,
+        "missed_count": sum(task.status == "Missed" or task.deadline < today for task in open_tasks),
+        "daily": daily,
     }
+
+
+def generate_task_advice(tasks, workload=None, *, now=None):
+    now = now or datetime.now()
+    today = now.date().isoformat()
+    ordered = sorted(_open_tasks(tasks), key=lambda task: _sort_key(task, today))
+    if not ordered:
+        return ["You’re all caught up. Add your next assignment or study session when you’re ready."]
+
+    workload = workload or analyze_workload(tasks, now=now)
+    first = ordered[0]
+    if first.status == "Missed" or first.deadline < today:
+        advice = [f"Recover next: {first.name} ({first.duration:g} hours). Its deadline was {first.deadline}."]
+    else:
+        days_left = (datetime.fromisoformat(first.deadline).date() - now.date()).days
+        due = {0: "today", 1: "tomorrow"}.get(days_left, f"in {days_left} days")
+        advice = [f"Start with {first.name}. It’s due {due} and needs about {first.duration:g} hours."]
+
+    tight_day = workload["first_tight_deadline"]
+    if tight_day:
+        advice.append(f"Work due by {tight_day} exceeds your available time before that deadline. Open another study block or review which tasks can be moved.")
+    gap = workload["capacity_gap_hours"]
+    if gap:
+        advice.append(f"Your open tasks need {workload['total_hours']:g} hours and you have {workload['available_hours']:g} free this week. Move or defer at least {gap:g} hours.")
+    if workload["missed_count"]:
+        advice.append(f"You have {workload['missed_count']} missed task(s). The planner fits them into recovery time after current deadlines.")
+    high_priority = [task.name for task in ordered if task.priority == "High" and task.id != first.id]
+    if high_priority:
+        advice.append(f"Also reserve time for these high-priority tasks: {', '.join(high_priority[:3])}.")
+    return advice
